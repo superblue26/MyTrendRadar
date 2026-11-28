@@ -5,6 +5,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import urllib.request
 from xml.sax.saxutils import escape
 import edge_tts
@@ -82,6 +83,18 @@ async def text_to_speech(text, output_path):
     await communicate.save(output_path)
 
 
+def sync_cover_image():
+    """将仓库根目录 cover.jpg 同步到 docs/cover.jpg，随站点一起发布"""
+    os.makedirs(DOCS_DIR, exist_ok=True)
+    src_cover = "cover.jpg"
+    dst_cover = os.path.join(DOCS_DIR, "cover.jpg")
+    if os.path.exists(src_cover):
+        shutil.copy2(src_cover, dst_cover)
+        print(f"✅ 已同步播客封面至 {dst_cover}")
+    else:
+        print("⚠️ 仓库根目录未找到 cover.jpg")
+
+
 def build_html_page(date_str, script_text, audio_rel_path):
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -115,6 +128,7 @@ def build_rss_feed(now_cn, date_str, script_text, audio_filename, audio_path):
     file_size = os.path.getsize(audio_path) if os.path.exists(audio_path) else 0
     pub_date = format_datetime(now_cn)
     audio_url = f"{SITE_URL}/audio/{audio_filename}"
+    cover_url = f"{SITE_URL}/cover.jpg"
     ep_title = f"TrendRadar 每日热点播报 ({date_str})"
     ep_desc = escape(script_text)
 
@@ -127,7 +141,12 @@ def build_rss_feed(now_cn, date_str, script_text, audio_filename, audio_path):
     <description>每日自动抓取全网科技、AI 与财经热点生成的专属语音播客。</description>
     <itunes:author>TrendRadar AI</itunes:author>
     <itunes:explicit>false</itunes:explicit>
-    <itunes:image href="https://raw.githubusercontent.com/superblue26/MyTrendRadar/main/cover.jpg" />
+    <itunes:image href="{cover_url}" />
+    <image>
+      <url>{cover_url}</url>
+      <title>TrendRadar 每日热点播客</title>
+      <link>{SITE_URL}</link>
+    </image>
     <item>
       <title>{escape(ep_title)}</title>
       <description>{ep_desc}</description>
@@ -173,6 +192,7 @@ def push_to_feishu(date_str, script_text):
 
 def main():
     os.makedirs(AUDIO_DIR, exist_ok=True)
+    sync_cover_image()
     now_cn = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
     date_str = now_cn.strftime("%Y-%m-%d")
     news_text = get_latest_news_content()
