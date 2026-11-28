@@ -1,10 +1,10 @@
 import asyncio
 import datetime
 import glob
+import json
 import os
 import re
 import urllib.request
-import json
 import edge_tts
 from openai import OpenAI
 
@@ -25,14 +25,13 @@ def get_latest_news_content():
     latest_file = max(candidates, key=os.path.getmtime)
     with open(latest_file, "r", encoding="utf-8", errors="ignore") as f:
         text = f.read()
-    # 去除 HTML 标签，截取前 6000 字避免超长
     clean_text = re.sub(r"<[^>]+>", " ", text)
     clean_text = re.sub(r"\s+", " ", clean_text).strip()
     return clean_text[:6000]
 
 
 def generate_podcast_script(news_text):
-    """优先使用 Gemini-2.5-flash，失败自动降级到 DeepSeek-chat"""
+    """优先使用 Gemini-3.8-flash，失败自动降级到 DeepSeek-chat"""
     prompt = (
         "你是一位专业、干练的科技与财经播客主播。请根据以下今日热点新闻素材，"
         "整理一份约 500 字的每日音频播报稿。要求：\n"
@@ -50,7 +49,7 @@ def generate_podcast_script(news_text):
                 base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
             )
             resp = client.chat.completions.create(
-                model="gemini-2.5-flash",
+                model="gemini-3.8-flash",
                 messages=[{"role": "user", "content": prompt}],
             )
             return resp.choices[0].message.content.strip()
@@ -141,4 +140,10 @@ def main():
     audio_path = os.path.join(AUDIO_DIR, audio_filename)
     asyncio.run(text_to_speech(script_text, audio_path))
 
-    build_html_page(date_str, script_text, f
+    build_html_page(date_str, script_text, f"audio/{audio_filename}")
+    push_to_feishu(date_str, script_text)
+    print("✅ 播客与静态页面生成完成")
+
+
+if __name__ == "__main__":
+    main()
