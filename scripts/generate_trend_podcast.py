@@ -127,6 +127,7 @@ def build_rss_feed(now_cn, date_str, script_text, audio_filename, audio_path):
     <description>每日自动抓取全网科技、AI 与财经热点生成的专属语音播客。</description>
     <itunes:author>TrendRadar AI</itunes:author>
     <itunes:explicit>false</itunes:explicit>
+    <itunes:image href="https://raw.githubusercontent.com/superblue26/MyTrendRadar/main/cover.jpg" />
     <item>
       <title>{escape(ep_title)}</title>
       <description>{ep_desc}</description>
