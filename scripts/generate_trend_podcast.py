@@ -1,141 +1,144 @@
-name: Get Hot News
+import asyncio
+import datetime
+import glob
+import os
+import re
+import urllib.request
+import json
+import edge_tts
+from openai import OpenAI
 
-on:
-  schedule:
-    # 北京时间 08:33 - 22:33 每小时运行一次（UTC 0:33 - 14:33）
-    - cron: "33 0-14 * * *"
+# 基础配置
+SITE_URL = "https://superblue26.github.io/MyTrendRadar"
+DOCS_DIR = "docs"
+AUDIO_DIR = os.path.join(DOCS_DIR, "audio")
+VOICE = "zh-CN-XiaoxiaoNeural"
 
-  workflow_dispatch:
 
-concurrency:
-  group: crawler-${{ github.ref_name }}
-  cancel-in-progress: true
+def get_latest_news_content():
+    """读取 TrendRadar 最新抓取的热点文本"""
+    candidates = []
+    for ext in ("output/**/*.txt", "output/**/*.md", "output/**/*.html"):
+        candidates.extend(glob.glob(ext, recursive=True))
+    if not candidates:
+        return "今日暂无抓取到新的热点新闻数据。"
+    latest_file = max(candidates, key=os.path.getmtime)
+    with open(latest_file, "r", encoding="utf-8", errors="ignore") as f:
+        text = f.read()
+    # 去除 HTML 标签，截取前 6000 字避免超长
+    clean_text = re.sub(r"<[^>]+>", " ", text)
+    clean_text = re.sub(r"\s+", " ", clean_text).strip()
+    return clean_text[:6000]
 
-permissions:
-  contents: write
-  actions: write
 
-jobs:
-  crawl:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+def generate_podcast_script(news_text):
+    """优先使用 Gemini-2.5-flash，失败自动降级到 DeepSeek-chat"""
+    prompt = (
+        "你是一位专业、干练的科技与财经播客主播。请根据以下今日热点新闻素材，"
+        "整理一份约 500 字的每日音频播报稿。要求：\n"
+        "1. 重点提炼 AI 科技与金融财经相关的高价值信息；\n"
+        "2. 口语化表达，适合直接朗读，不要使用 Markdown 符号、星号或网址；\n"
+        "3. 开头简短问候，结尾自然收束。\n\n"
+        f"热点素材：\n{news_text}"
+    )
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
-          clean: true
+    gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("AI_API_KEY")
+    if gemini_key:
+        try:
+            client = OpenAI(
+                api_key=gemini_key,
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            )
+            resp = client.chat.completions.create(
+                model="gemini-2.5-flash",
+                messages=[{"role": "user", "content": prompt}],
+            )
+            return resp.choices[0].message.content.strip()
+        except Exception as e:
+            print(f"Gemini 调用失败，尝试切换 DeepSeek: {e}")
 
-      - name: Check Expiration
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          WORKFLOW_FILE="crawler.yml"
-          API_URL="repos/${{ github.repository }}/actions/workflows/$WORKFLOW_FILE/runs"
+    deepseek_key = os.getenv("DEEPSEEK_API_KEY")
+    if deepseek_key:
+        try:
+            client = OpenAI(
+                api_key=deepseek_key,
+                base_url="https://api.deepseek.com",
+            )
+            resp = client.chat.completions.create(
+                model="deepseek-chat",
+                messages=[{"role": "user", "content": prompt}],
+            )
+            return resp.choices[0].message.content.strip()
+        except Exception as e:
+            print(f"DeepSeek 调用失败: {e}")
 
-          TOTAL=$(gh api "$API_URL" --jq '.total_count')
-          if [ -z "$TOTAL" ] || [ "$TOTAL" -eq 0 ]; then
-            echo "No previous runs found, skipping expiration check"
-            exit 0
-          fi
+    return "大家好，欢迎收听今日热点播报。由于 AI 摘要服务暂时不可用，请直接前往网页查看今日原始热点列表。"
 
-          LAST_PAGE=$(( (TOTAL + 99) / 100 ))
-          FIRST_RUN_DATE=$(gh api "$API_URL?per_page=100&page=$LAST_PAGE" --jq '.workflow_runs[-1].created_at')
 
-          if [ -n "$FIRST_RUN_DATE" ]; then
-            CURRENT_TIMESTAMP=$(date +%s)
-            FIRST_RUN_TIMESTAMP=$(date -d "$FIRST_RUN_DATE" +%s)
-            DIFF_SECONDS=$((CURRENT_TIMESTAMP - FIRST_RUN_TIMESTAMP))
-            LIMIT_SECONDS=604800
+async def text_to_speech(text, output_path):
+    communicate = edge_tts.Communicate(text, VOICE)
+    await communicate.save(output_path)
 
-            if [ $DIFF_SECONDS -gt $LIMIT_SECONDS ]; then
-              echo "⚠️ 试用期已结束，请运行 'Check In' 签到续期"
-              echo "⚠️ Trial expired. Run 'Check In' to renew."
-              gh workflow disable "$WORKFLOW_FILE"
-              exit 1
-            else
-              DAYS_LEFT=$(( (LIMIT_SECONDS - DIFF_SECONDS) / 86400 ))
-              echo "✅ 试用期剩余 ${DAYS_LEFT} 天，到期前请运行 'Check In' 签到续期"
-              echo "✅ Trial: ${DAYS_LEFT} days left. Run 'Check In' before expiry to renew."
-            fi
-          fi
 
-      - name: Set up Python
-        if: success()
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
+def build_html_page(date_str, script_text, audio_rel_path):
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TrendRadar 每日热点播客 - {date_str}</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; line-height: 1.7; color: #222; }}
+    h1 {{ font-size: 1.6rem; margin-bottom: 0.5rem; }}
+    .date {{ color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }}
+    audio {{ width: 100%; margin: 1rem 0 2rem; }}
+    .script {{ white-space: pre-wrap; background: #f8f9fa; padding: 20px; border-radius: 8px; }}
+  </style>
+</head>
+<body>
+  <h1>🎙️ TrendRadar 每日热点播客</h1>
+  <div class="date">更新日期：{date_str}</div>
+  <audio controls src="{audio_rel_path}">您的浏览器不支持音频播放。</audio>
+  <div class="script">{script_text}</div>
+</body>
+</html>
+"""
+    with open(os.path.join(DOCS_DIR, "index.html"), "w", encoding="utf-8") as f:
+        f.write(html)
 
-      - name: Install uv
-        if: success()
-        uses: astral-sh/setup-uv@v7
 
-      - name: Install dependencies
-        if: success()
-        run: uv sync --frozen --no-dev
+def push_to_feishu(date_str, script_text):
+    webhook = os.getenv("FEISHU_WEBHOOK_URL")
+    if not webhook:
+        print("未配置 FEISHU_WEBHOOK_URL，跳过飞书推送。")
+        return
+    payload = {
+        "msg_type": "text",
+        "content": {
+            "text": f"🎙️ TrendRadar 每日热点播客已更新（{date_str}）\n\n在线收听与全文：{SITE_URL}\n\n摘要预览：\n{script_text[:200]}..."
+        },
+    }
+    req = urllib.request.Request(
+        webhook,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            print("飞书推送状态:", resp.status)
+    except Exception as e:
+        print(f"飞书推送失败: {e}")
 
-      - name: Verify required files
-        if: success()
-        run: |
-          if [ ! -f config/config.yaml ]; then
-            echo "Error: Config missing"
-            exit 1
-          fi
 
-      - name: Run crawler
-        if: success()
-        env:
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DINGTALK_WEBHOOK_URL: ${{ secrets.DINGTALK_WEBHOOK_URL }}
-          WEWORK_WEBHOOK_URL: ${{ secrets.WEWORK_WEBHOOK_URL }}
-          WEWORK_MSG_TYPE: ${{ secrets.WEWORK_MSG_TYPE }}
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
-          EMAIL_SMTP_SERVER: ${{ secrets.EMAIL_SMTP_SERVER }}
-          EMAIL_SMTP_PORT: ${{ secrets.EMAIL_SMTP_PORT }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          NTFY_SERVER_URL: ${{ secrets.NTFY_SERVER_URL }}
-          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
-          BARK_URL: ${{ secrets.BARK_URL }}
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
-          GENERIC_WEBHOOK_TEMPLATE: ${{ secrets.GENERIC_WEBHOOK_TEMPLATE }}
-          AI_ANALYSIS_ENABLED: ${{ secrets.AI_ANALYSIS_ENABLED }}
-          AI_API_KEY: ${{ secrets.AI_API_KEY || secrets.GEMINI_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          AI_MODEL: ${{ secrets.AI_MODEL }}
-          AI_API_BASE: ${{ secrets.AI_API_BASE }}
-          S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
-          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
-          S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-          GITHUB_ACTIONS: true
-        run: uv run python -m trendradar
+def main():
+    os.makedirs(AUDIO_DIR, exist_ok=True)
+    date_str = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y-%m-%d")
+    news_text = get_latest_news_content()
+    script_text = generate_podcast_script(news_text)
 
-      - name: Generate Trend Blog & Podcast
-        if: always()
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          AI_API_KEY: ${{ secrets.AI_API_KEY || secrets.GEMINI_API_KEY }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
-        run: |
-          pip install edge-tts openai
-          python scripts/generate_trend_podcast.py
+    audio_filename = f"{date_str}.mp3"
+    audio_path = os.path.join(AUDIO_DIR, audio_filename)
+    asyncio.run(text_to_speech(script_text, audio_path))
 
-      - name: Deploy Blog & Podcast to GitHub Pages
-        if: always()
-        uses: peaceiris/actions-gh-pages@v4
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./docs
-          keep_files: true
-          commit_message: "🎙️ Update TrendRadar Blog & Podcast"
-          publish_branch: gh-pages
-          enable_jekyll: true
+    build_html_page(date_str, script_text, f
