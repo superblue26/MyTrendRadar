@@ -1,15 +1,18 @@
 import asyncio
 import datetime
+from email.utils import format_datetime
 import glob
 import json
 import os
 import re
 import urllib.request
+from xml.sax.saxutils import escape
 import edge_tts
 from openai import OpenAI
 
 # 基础配置
 SITE_URL = "https://superblue26.github.io/MyTrendRadar"
+FEED_URL = f"{SITE_URL}/feed.xml"
 DOCS_DIR = "docs"
 AUDIO_DIR = os.path.join(DOCS_DIR, "audio")
 VOICE = "zh-CN-XiaoxiaoNeural"
@@ -89,21 +92,53 @@ def build_html_page(date_str, script_text, audio_rel_path):
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; line-height: 1.7; color: #222; }}
     h1 {{ font-size: 1.6rem; margin-bottom: 0.5rem; }}
-    .date {{ color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }}
+    .meta {{ color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }}
+    .meta a {{ color: #0969da; text-decoration: none; }}
     audio {{ width: 100%; margin: 1rem 0 2rem; }}
     .script {{ white-space: pre-wrap; background: #f8f9fa; padding: 20px; border-radius: 8px; }}
   </style>
 </head>
 <body>
   <h1>🎙️ TrendRadar 每日热点播客</h1>
-  <div class="date">更新日期：{date_str}</div>
+  <div class="meta">更新日期：{date_str} ｜ <a href="feed.xml">Apple Podcasts RSS 订阅源</a></div>
   <audio controls src="{audio_rel_path}">您的浏览器不支持音频播放。</audio>
-  <div class="script">{script_text}</div>
+  <div class="script">{escape(script_text)}</div>
 </body>
 </html>
 """
     with open(os.path.join(DOCS_DIR, "index.html"), "w", encoding="utf-8") as f:
         f.write(html)
+
+
+def build_rss_feed(now_cn, date_str, script_text, audio_filename, audio_path):
+    """生成符合 Apple Podcasts 规范的 feed.xml"""
+    file_size = os.path.getsize(audio_path) if os.path.exists(audio_path) else 0
+    pub_date = format_datetime(now_cn)
+    audio_url = f"{SITE_URL}/audio/{audio_filename}"
+    ep_title = f"TrendRadar 每日热点播报 ({date_str})"
+    ep_desc = escape(script_text)
+
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>TrendRadar 每日热点播客</title>
+    <link>{SITE_URL}</link>
+    <language>zh-cn</language>
+    <description>每日自动抓取全网科技、AI 与财经热点生成的专属语音播客。</description>
+    <itunes:author>TrendRadar AI</itunes:author>
+    <itunes:explicit>false</itunes:explicit>
+    <item>
+      <title>{escape(ep_title)}</title>
+      <description>{ep_desc}</description>
+      <pubDate>{pub_date}</pubDate>
+      <guid isPermaLink="false">trendradar-{date_str}</guid>
+      <enclosure url="{audio_url}" length="{file_size}" type="audio/mpeg" />
+    </item>
+  </channel>
+</rss>
+"""
+    with open(os.path.join(DOCS_DIR, "feed.xml"), "w", encoding="utf-8") as f:
+        f.write(rss_xml)
 
 
 def push_to_feishu(date_str, script_text):
@@ -114,7 +149,12 @@ def push_to_feishu(date_str, script_text):
     payload = {
         "msg_type": "text",
         "content": {
-            "text": f"🎙️ TrendRadar 每日热点播客已更新（{date_str}）\n\n在线收听与全文：{SITE_URL}\n\n摘要预览：\n{script_text[:200]}..."
+            "text": (
+                f"🎙️ TrendRadar 每日热点播客已更新（{date_str}）\n\n"
+                f"🌐 在线收听与全文：{SITE_URL}\n"
+                f"🎧 Apple Podcasts 订阅源：{FEED_URL}\n\n"
+                f"摘要预览：\n{script_text[:200]}..."
+            )
         },
     }
     req = urllib.request.Request(
@@ -132,7 +172,8 @@ def push_to_feishu(date_str, script_text):
 
 def main():
     os.makedirs(AUDIO_DIR, exist_ok=True)
-    date_str = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y-%m-%d")
+    now_cn = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+    date_str = now_cn.strftime("%Y-%m-%d")
     news_text = get_latest_news_content()
     script_text = generate_podcast_script(news_text)
 
@@ -141,8 +182,9 @@ def main():
     asyncio.run(text_to_speech(script_text, audio_path))
 
     build_html_page(date_str, script_text, f"audio/{audio_filename}")
+    build_rss_feed(now_cn, date_str, script_text, audio_filename, audio_path)
     push_to_feishu(date_str, script_text)
-    print("✅ 播客与静态页面生成完成")
+    print("✅ 播客、RSS 与静态页面生成完成")
 
 
 if __name__ == "__main__":
