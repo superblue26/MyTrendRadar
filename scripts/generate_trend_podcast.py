@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import urllib.request
+import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 import edge_tts
 from openai import OpenAI
@@ -18,6 +19,13 @@ DOCS_DIR = "docs"
 AUDIO_DIR = os.path.join(DOCS_DIR, "audio")
 VOICE = "zh-CN-XiaoxiaoNeural"
 
+# 彭博社官方 RSS 源（市场、科技、宏观经济）
+BLOOMBERG_FEEDS = [
+    ("Bloomberg Markets", "https://feeds.bloomberg.com/markets/news.rss"),
+    ("Bloomberg Tech", "https://feeds.bloomberg.com/technology/news.rss"),
+    ("Bloomberg Economics", "https://feeds.bloomberg.com/economics/news.rss"),
+]
+
 
 def get_latest_news_content():
     """读取 TrendRadar 最新抓取的热点文本"""
@@ -25,21 +33,45 @@ def get_latest_news_content():
     for ext in ("output/**/*.txt", "output/**/*.md", "output/**/*.html"):
         candidates.extend(glob.glob(ext, recursive=True))
     if not candidates:
-        return "今日暂无抓取到新的热点新闻数据。"
+        return "今日暂无抓取到新的国内热点新闻数据。"
     latest_file = max(candidates, key=os.path.getmtime)
     with open(latest_file, "r", encoding="utf-8", errors="ignore") as f:
         text = f.read()
     clean_text = re.sub(r"<[^>]+>", " ", text)
     clean_text = re.sub(r"\s+", " ", clean_text).strip()
-    return clean_text[:6000]
+    return clean_text[:4500]
+
+
+def fetch_bloomberg_news(limit_per_feed=5):
+    """抓取彭博社官方 RSS 最新头条与摘要"""
+    items_text = []
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for name, url in BLOOMBERG_FEEDS:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                root = ET.fromstring(resp.read())
+            items = root.findall(".//item")[:limit_per_feed]
+            lines = [f"【{name}】"]
+            for item in items:
+                title = (item.findtext("title") or "").strip()
+                desc = (item.findtext("description") or "").strip()
+                desc = re.sub(r"<[^>]+>", "", desc).strip()
+                if title:
+                    lines.append(f"- {title}：{desc[:150]}")
+            if len(lines) > 1:
+                items_text.append("\n".join(lines))
+        except Exception as e:
+            print(f"⚠️ 抓取 {name} 失败: {e}")
+    return "\n\n".join(items_text) if items_text else "今日暂未获取到彭博社最新资讯。"
 
 
 def generate_podcast_script(news_text):
     """优先使用 Gemini-3.8-flash，失败自动降级到 DeepSeek-chat"""
     prompt = (
-        "你是一位专业、干练的科技与财经播客主播。请根据以下今日热点新闻素材，"
-        "整理一份约 500 字的每日音频播报稿。要求：\n"
-        "1. 重点提炼 AI 科技与金融财经相关的高价值信息；\n"
+        "你是一位专业、干练的科技与财经播客主播。请根据以下今日热点新闻素材（包含彭博社海外资讯与国内热点），"
+        "整理一份约 600 字的每日音频播报稿。要求：\n"
+        "1. 中英文素材统一用自然流畅的中文播报，优先解读彭博社的海外市场、宏观与科技动态，再结合国内 AI 科技与财经高价值信息；\n"
         "2. 口语化表达，适合直接朗读，不要使用 Markdown 符号、星号或网址；\n"
         "3. 开头简短问候，结尾自然收束。\n\n"
         f"热点素材：\n{news_text}"
@@ -138,9 +170,12 @@ def build_rss_feed(now_cn, date_str, script_text, audio_filename, audio_path):
     <title>TrendRadar 每日热点播客</title>
     <link>{SITE_URL}</link>
     <language>zh-cn</language>
-    <description>每日自动抓取全网科技、AI 与财经热点生成的专属语音播客。</description>
+    <description>每日自动抓取彭博社与全网科技、AI 及财经热点生成的专属语音播客。</description>
     <itunes:author>TrendRadar AI</itunes:author>
+    <itunes:type>episodic</itunes:type>
     <itunes:explicit>false</itunes:explicit>
+    <itunes:category text="Technology" />
+    <itunes:category text="Business" />
     <itunes:image href="{cover_url}" />
     <image>
       <url>{cover_url}</url>
@@ -149,7 +184,9 @@ def build_rss_feed(now_cn, date_str, script_text, audio_filename, audio_path):
     </image>
     <item>
       <title>{escape(ep_title)}</title>
+      <link>{SITE_URL}</link>
       <description>{ep_desc}</description>
+      <itunes:author>TrendRadar AI</itunes:author>
       <pubDate>{pub_date}</pubDate>
       <guid isPermaLink="false">trendradar-{date_str}</guid>
       <enclosure url="{audio_url}" length="{file_size}" type="audio/mpeg" />
@@ -195,8 +232,11 @@ def main():
     sync_cover_image()
     now_cn = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
     date_str = now_cn.strftime("%Y-%m-%d")
+
     news_text = get_latest_news_content()
-    script_text = generate_podcast_script(news_text)
+    bloomberg_text = fetch_bloomberg_news(limit_per_feed=5)
+    combined_news = f"=== 彭博社精选 ===\n{bloomberg_text}\n\n=== 国内热点 ===\n{news_text}"
+    script_text = generate_podcast_script(combined_news[:7500])
 
     audio_filename = f"{date_str}.mp3"
     audio_path = os.path.join(AUDIO_DIR, audio_filename)
