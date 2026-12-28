@@ -17,7 +17,8 @@ SITE_URL = "https://superblue26.github.io/MyTrendRadar"
 FEED_URL = f"{SITE_URL}/feed.xml"
 DOCS_DIR = "docs"
 AUDIO_DIR = os.path.join(DOCS_DIR, "audio")
-VOICE = "zh-CN-XiaoxiaoNeural"
+# 原生多语言女声 Ava（英文发音地道，中英切换自然）；想换男声可改为 "en-US-AndrewMultilingualNeural"
+VOICE = "en-US-AvaMultilingualNeural"
 
 # 彭博社官方 RSS 源（市场、科技、宏观经济）
 BLOOMBERG_FEEDS = [
@@ -111,7 +112,7 @@ def generate_podcast_script(news_text):
 
 
 async def text_to_speech(text, output_path):
-    communicate = edge_tts.Communicate(text, VOICE)
+    communicate = edge_tts.Communicate(text, VOICE, rate="+0%")
     await communicate.save(output_path)
 
 
